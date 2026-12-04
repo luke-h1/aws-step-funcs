@@ -1,0 +1,36 @@
+name: Validate
+description: Validate Go code, state machine contracts and Terraform
+runs:
+  using: composite
+  steps:
+    - name: Go build
+      run: go build ./...
+      shell: bash
+
+    - name: golangci-lint
+      uses: golangci/golangci-lint-action@v9
+      with:
+        version: v2.15.0
+
+    - name: Go test (includes ASL contract tests)
+      run: go test -race -shuffle=on -count=1 ./...
+      shell: bash
+
+    - name: Check go.mod is tidy
+      run: |
+        go mod tidy
+        git diff --exit-code go.mod go.sum
+      shell: bash
+
+    - name: govulncheck
+      run: go tool govulncheck ./...
+      shell: bash
+
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v4
+      with:
+        terraform_wrapper: false
+
+    - name: Terraform fmt and validate
+      run: make tf-fmt tf-validate
+      shell: bash

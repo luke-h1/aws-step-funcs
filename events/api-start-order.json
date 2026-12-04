@@ -1,0 +1,8 @@
+{
+  "version": "2.0",
+  "rawPath": "/orders",
+  "headers": { "x-api-key": "local-key", "content-type": "application/json" },
+  "requestContext": { "http": { "method": "POST", "path": "/orders" } },
+  "body": "{\"orderId\":\"ord_local_1\",\"customerId\":\"cus_1\",\"currency\":\"GBP\",\"paymentToken\":\"tok_ok\",\"lines\":[{\"sku\":\"SKU-A\",\"quantity\":2,\"unitPriceMinor\":1500}],\"shippingAddress\":{\"line1\":\"1 Road\",\"city\":\"London\",\"postcode\":\"E1 1AA\",\"country\":\"GB\"}}",
+  "isBase64Encoded": false
+}

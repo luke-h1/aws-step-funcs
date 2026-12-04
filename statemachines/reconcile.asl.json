@@ -1,0 +1,105 @@
+{
+  "Comment": "A Standard execution stops at 25,000 history events, so after a fixed number of pages the execution starts a fresh copy of itself and ends.",
+  "QueryLanguage": "JSONata",
+  "StartAt": "Init",
+  "States": {
+    "Init": {
+      "Type": "Pass",
+      "Assign": {
+        "root": "{% $exists($states.input.root) ? $states.input.root : $states.context.Execution.Name %}",
+        "cursor": "{% $exists($states.input.cursor) ? $states.input.cursor : '' %}",
+        "generation": "{% $exists($states.input.generation) ? $states.input.generation : 1 %}",
+        "settledTotal": "{% $exists($states.input.settledTotal) ? $states.input.settledTotal : 0 %}",
+        "iteration": 0
+      },
+      "Next": "SettlePage"
+    },
+    "SettlePage": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Arguments": {
+        "FunctionName": "${fn_payment_settle}",
+        "Payload": {
+          "cursor": "{% $cursor %}"
+        }
+      },
+      "Assign": {
+        "cursor": "{% $states.result.Payload.nextCursor %}",
+        "hasMore": "{% $states.result.Payload.hasMore %}",
+        "settledTotal": "{% $settledTotal + $states.result.Payload.settled %}",
+        "iteration": "{% $iteration + 1 %}"
+      },
+      "Output": {},
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Next": "MorePages"
+    },
+    "MorePages": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $not($hasMore) %}",
+          "Next": "Done"
+        },
+        {
+          "Condition": "{% $iteration >= ${reconcile_max_iterations} %}",
+          "Next": "ContinueAsNew"
+        }
+      ],
+      "Default": "Pause"
+    },
+    "Pause": {
+      "Type": "Wait",
+      "Seconds": 1,
+      "Next": "SettlePage"
+    },
+    "ContinueAsNew": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::states:startExecution",
+      "Arguments": {
+        "StateMachineArn": "{% $states.context.StateMachine.Id %}",
+        "Name": "{% $root & '-g' & $string($generation + 1) %}",
+        "Input": {
+          "root": "{% $root %}",
+          "cursor": "{% $cursor %}",
+          "generation": "{% $generation + 1 %}",
+          "settledTotal": "{% $settledTotal %}"
+        }
+      },
+      "Output": {
+        "continuedAs": "{% $states.result.ExecutionArn %}",
+        "generation": "{% $generation %}",
+        "settledTotal": "{% $settledTotal %}"
+      },
+      "Retry": [
+        {
+          "ErrorEquals": ["StepFunctions.SdkClientException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 5,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "End": true
+    },
+    "Done": {
+      "Type": "Succeed",
+      "Output": {
+        "settledTotal": "{% $settledTotal %}",
+        "generations": "{% $generation %}"
+      }
+    }
+  }
+}

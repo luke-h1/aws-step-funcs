@@ -1,0 +1,43 @@
+name: Deploy staging
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [opened, synchronize, edited, reopened]
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+permissions:
+  contents: read
+
+env:
+  TF_VAR_env: staging
+  TF_VAR_api_key: ${{ secrets.STAGING_API_KEY }}
+  TF_VAR_alarm_email: ${{ secrets.ALARM_EMAIL }}
+  TF_VAR_deployed_by: ${{ github.actor }}
+  TF_VAR_git_sha: ${{ github.sha }}
+
+jobs:
+  release:
+    name: Deploy staging
+    if: github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.head_ref }}
+
+      - name: Install
+        uses: ./.github/actions/install
+
+      - name: Validate
+        uses: ./.github/actions/validate
+
+      - name: Deploy
+        uses: ./.github/actions/deploy
+        with:
+          environment: staging
+          aws-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}

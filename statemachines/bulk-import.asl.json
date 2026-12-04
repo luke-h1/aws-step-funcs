@@ -1,0 +1,121 @@
+{
+  "StartAt": "ImportOrders",
+  "States": {
+    "ImportOrders": {
+      "Type": "Map",
+      "Label": "ImportOrders",
+      "ItemReader": {
+        "Resource": "arn:aws:states:::s3:getObject",
+        "ReaderConfig": {
+          "InputType": "CSV",
+          "CSVHeaderLocation": "FIRST_ROW"
+        },
+        "Parameters": {
+          "Bucket.$": "$.bucket",
+          "Key.$": "$.key"
+        }
+      },
+      "ItemBatcher": {
+        "MaxItemsPerBatch": ${import_batch_size},
+        "MaxInputBytesPerBatch": 262144,
+        "BatchInput": {
+          "importId.$": "$.importId"
+        }
+      },
+      "MaxConcurrency": ${import_max_concurrency},
+      "ToleratedFailurePercentage": ${import_tolerated_failure_percentage},
+      "ItemProcessor": {
+        "ProcessorConfig": {
+          "Mode": "DISTRIBUTED",
+          "ExecutionType": "EXPRESS"
+        },
+        "StartAt": "ProcessBatch",
+        "States": {
+          "ProcessBatch": {
+            "Type": "Task",
+            "Resource": "arn:aws:states:::lambda:invoke",
+            "Parameters": {
+              "FunctionName": "${fn_import_batch}",
+              "Payload": {
+                "BatchInput.$": "$.BatchInput",
+                "Items.$": "$.Items"
+              }
+            },
+            "OutputPath": "$.Payload",
+            "Retry": [
+              {
+                "ErrorEquals": [
+                  "Lambda.ServiceException",
+                  "Lambda.AWSLambdaException",
+                  "Lambda.SdkClientException",
+                  "Lambda.TooManyRequestsException"
+                ],
+                "IntervalSeconds": 1,
+                "MaxAttempts": 3,
+                "BackoffRate": 2,
+                "JitterStrategy": "FULL"
+              },
+              {
+                "ErrorEquals": ["States.TaskFailed"],
+                "IntervalSeconds": 2,
+                "MaxAttempts": 2,
+                "BackoffRate": 2,
+                "JitterStrategy": "FULL"
+              }
+            ],
+            "End": true
+          }
+        }
+      },
+      "ResultWriter": {
+        "Resource": "arn:aws:states:::s3:putObject",
+        "Parameters": {
+          "Bucket": "${results_bucket}",
+          "Prefix": "map-runs"
+        }
+      },
+      "ResultPath": "$.map",
+      "Catch": [
+        {
+          "Comment": "The error output has no ResultWriterDetails, so Summarise cannot run on this path even though the result files exist.",
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "ImportFailed"
+        }
+      ],
+      "Next": "Summarise"
+    },
+    "Summarise": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${fn_import_summary}",
+        "Payload": {
+          "importId.$": "$.importId",
+          "resultWriterDetails.$": "$.map.ResultWriterDetails"
+        }
+      },
+      "OutputPath": "$.Payload",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "End": true
+    },
+    "ImportFailed": {
+      "Type": "Fail",
+      "ErrorPath": "$.error.Error",
+      "CausePath": "$.error.Cause"
+    }
+  }
+}

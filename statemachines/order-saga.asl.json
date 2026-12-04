@@ -1,0 +1,497 @@
+{
+  "StartAt": "RecordOrder",
+  "States": {
+    "RecordOrder": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:putItem",
+      "Parameters": {
+        "TableName": "${orders_table}",
+        "Item": {
+          "orderId": { "S.$": "$.orderId" },
+          "status": { "S": "RECEIVED" },
+          "executionArn": { "S.$": "$$.Execution.Id" },
+          "updatedAt": { "S.$": "$$.State.EnteredTime" }
+        }
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDB.ProvisionedThroughputExceededException",
+            "DynamoDB.ThrottlingException",
+            "DynamoDB.InternalServerErrorException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 5,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Next": "Validate"
+    },
+    "Validate": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::states:startExecution.sync:2",
+      "Parameters": {
+        "StateMachineArn": "${validate_state_machine_arn}",
+        "Input": {
+          "orderId.$": "$.orderId",
+          "order.$": "$.order",
+          "AWS_STEP_FUNCTIONS_STARTED_BY_EXECUTION_ID.$": "$$.Execution.Id"
+        }
+      },
+      "ResultSelector": {
+        "result.$": "$.Output"
+      },
+      "ResultPath": "$.validation",
+      "Retry": [
+        {
+          "Comment": "The child's own error names do not reach this state. Every child failure arrives as States.TaskFailed.",
+          "ErrorEquals": ["States.TaskFailed"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        },
+        {
+          "ErrorEquals": [
+            "StepFunctions.ExecutionLimitExceededException",
+            "StepFunctions.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 5,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "MarkFailed"
+        }
+      ],
+      "Next": "IsValid"
+    },
+    "IsValid": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.validation.result.valid",
+          "BooleanEquals": false,
+          "Next": "ValidationRejected"
+        }
+      ],
+      "Default": "ReserveInventory"
+    },
+    "ValidationRejected": {
+      "Type": "Pass",
+      "Parameters": {
+        "Error": "ValidationRejected",
+        "Cause.$": "$.validation.result.reason"
+      },
+      "ResultPath": "$.error",
+      "Next": "MarkRejected"
+    },
+    "ReserveInventory": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${fn_inventory_reserve}",
+        "Payload": {
+          "orderId.$": "$.orderId",
+          "order.$": "$.order",
+          "reservationId.$": "States.Format('{}-reservation', $.orderId)"
+        }
+      },
+      "ResultSelector": {
+        "reservationId.$": "$.Payload.reservationId",
+        "skuCount.$": "$.Payload.skuCount"
+      },
+      "ResultPath": "$.reservation",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["OutOfStock"],
+          "ResultPath": "$.error",
+          "Next": "MarkRejected"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "ReleaseInventory"
+        }
+      ],
+      "Next": "NeedsApproval"
+    },
+    "NeedsApproval": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.validation.result.requiresApproval",
+          "BooleanEquals": true,
+          "Next": "RequestApproval"
+        }
+      ],
+      "Default": "ChargePayment"
+    },
+    "RequestApproval": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke.waitForTaskToken",
+      "Parameters": {
+        "FunctionName": "${fn_request_approval}",
+        "Payload": {
+          "taskToken.$": "$$.Task.Token",
+          "orderId.$": "$.orderId",
+          "amountMinor.$": "$.validation.result.totalMinor",
+          "currency.$": "$.validation.result.currency"
+        }
+      },
+      "TimeoutSeconds": ${approval_timeout_seconds},
+      "ResultPath": "$.approval",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["ApprovalRejected", "States.Timeout"],
+          "ResultPath": "$.error",
+          "Next": "ReleaseInventory"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "ReleaseInventory"
+        }
+      ],
+      "Next": "ChargePayment"
+    },
+    "ChargePayment": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${fn_payment_charge}",
+        "Payload": {
+          "orderId.$": "$.orderId",
+          "order.$": "$.order",
+          "idempotencyKey.$": "States.Format('{}:charge', $$.Execution.Name)"
+        }
+      },
+      "ResultSelector": {
+        "chargeId.$": "$.Payload.chargeId",
+        "amountMinor.$": "$.Payload.amountMinor"
+      },
+      "ResultPath": "$.payment",
+      "Retry": [
+        {
+          "ErrorEquals": ["PaymentProviderUnavailable"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 4,
+          "BackoffRate": 2,
+          "MaxDelaySeconds": 20,
+          "JitterStrategy": "FULL"
+        },
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["PaymentDeclined"],
+          "ResultPath": "$.error",
+          "Next": "ReleaseInventory"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "RefundIfCharged"
+        }
+      ],
+      "Next": "ShipOrder"
+    },
+    "ShipOrder": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${fn_ship_order}",
+        "Payload": {
+          "orderId.$": "$.orderId",
+          "order.$": "$.order"
+        }
+      },
+      "ResultSelector": {
+        "carrier.$": "$.Payload.carrier",
+        "trackingNumber.$": "$.Payload.trackingNumber"
+      },
+      "ResultPath": "$.shipment",
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "Lambda.TooManyRequestsException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["AddressUndeliverable"],
+          "ResultPath": "$.error",
+          "Next": "RefundIfCharged"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "RefundIfCharged"
+        }
+      ],
+      "Next": "MarkCompleted"
+    },
+    "MarkCompleted": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${orders_table}",
+        "Key": {
+          "orderId": { "S.$": "$.orderId" }
+        },
+        "UpdateExpression": "SET #s = :s, trackingNumber = :t, totalMinor = :total, updatedAt = :u",
+        "ExpressionAttributeNames": { "#s": "status" },
+        "ExpressionAttributeValues": {
+          ":s": { "S": "COMPLETED" },
+          ":t": { "S.$": "$.shipment.trackingNumber" },
+          ":total": { "N.$": "States.Format('{}', $.payment.amountMinor)" },
+          ":u": { "S.$": "$$.State.EnteredTime" }
+        }
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDB.ProvisionedThroughputExceededException",
+            "DynamoDB.ThrottlingException",
+            "DynamoDB.InternalServerErrorException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 5,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Next": "Completed"
+    },
+    "Completed": {
+      "Type": "Pass",
+      "Parameters": {
+        "orderId.$": "$.orderId",
+        "status": "COMPLETED",
+        "shipment.$": "$.shipment",
+        "payment.$": "$.payment"
+      },
+      "End": true
+    },
+    "RefundIfCharged": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${fn_payment_refund}",
+        "Payload": {
+          "orderId.$": "$.orderId",
+          "idempotencyKey.$": "States.Format('{}:charge', $$.Execution.Name)"
+        }
+      },
+      "ResultSelector": {
+        "refunded.$": "$.Payload.refunded"
+      },
+      "ResultPath": "$.refund",
+      "Retry": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 8,
+          "BackoffRate": 2,
+          "MaxDelaySeconds": 300,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.compensationError",
+          "Next": "CompensationFailed"
+        }
+      ],
+      "Next": "ReleaseInventory"
+    },
+    "ReleaseInventory": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${fn_inventory_release}",
+        "Payload": {
+          "orderId.$": "$.orderId",
+          "reservationId.$": "States.Format('{}-reservation', $.orderId)"
+        }
+      },
+      "ResultSelector": {
+        "released.$": "$.Payload.released"
+      },
+      "ResultPath": "$.release",
+      "Retry": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 8,
+          "BackoffRate": 2,
+          "MaxDelaySeconds": 300,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.compensationError",
+          "Next": "CompensationFailed"
+        }
+      ],
+      "Next": "AfterCompensation"
+    },
+    "AfterCompensation": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Or": [
+            { "Variable": "$.error.Error", "StringEquals": "ApprovalRejected" },
+            { "Variable": "$.error.Error", "StringEquals": "States.Timeout" },
+            { "Variable": "$.error.Error", "StringEquals": "PaymentDeclined" },
+            { "Variable": "$.error.Error", "StringEquals": "AddressUndeliverable" }
+          ],
+          "Next": "MarkRejected"
+        }
+      ],
+      "Default": "MarkFailed"
+    },
+    "MarkRejected": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${orders_table}",
+        "Key": {
+          "orderId": { "S.$": "$.orderId" }
+        },
+        "UpdateExpression": "SET #s = :s, reason = :r, detail = :d, updatedAt = :u",
+        "ExpressionAttributeNames": { "#s": "status" },
+        "ExpressionAttributeValues": {
+          ":s": { "S": "REJECTED" },
+          ":r": { "S.$": "$.error.Error" },
+          ":d": { "S.$": "$.error.Cause" },
+          ":u": { "S.$": "$$.State.EnteredTime" }
+        }
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDB.ProvisionedThroughputExceededException",
+            "DynamoDB.ThrottlingException",
+            "DynamoDB.InternalServerErrorException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 5,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Next": "Rejected"
+    },
+    "Rejected": {
+      "Type": "Pass",
+      "Parameters": {
+        "orderId.$": "$.orderId",
+        "status": "REJECTED",
+        "reason.$": "$.error.Error"
+      },
+      "End": true
+    },
+    "MarkFailed": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${orders_table}",
+        "Key": {
+          "orderId": { "S.$": "$.orderId" }
+        },
+        "UpdateExpression": "SET #s = :s, reason = :r, detail = :d, updatedAt = :u",
+        "ExpressionAttributeNames": { "#s": "status" },
+        "ExpressionAttributeValues": {
+          ":s": { "S": "FAILED" },
+          ":r": { "S.$": "$.error.Error" },
+          ":d": { "S.$": "$.error.Cause" },
+          ":u": { "S.$": "$$.State.EnteredTime" }
+        }
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "DynamoDB.ProvisionedThroughputExceededException",
+            "DynamoDB.ThrottlingException",
+            "DynamoDB.InternalServerErrorException"
+          ],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 5,
+          "BackoffRate": 2,
+          "JitterStrategy": "FULL"
+        }
+      ],
+      "Next": "Failed"
+    },
+    "Failed": {
+      "Type": "Fail",
+      "ErrorPath": "$.error.Error",
+      "CausePath": "$.error.Cause"
+    },
+    "CompensationFailed": {
+      "Type": "Fail",
+      "Error": "CompensationFailed",
+      "CausePath": "$.compensationError.Cause"
+    }
+  }
+}

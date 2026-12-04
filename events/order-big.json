@@ -1,0 +1,8 @@
+{
+  "orderId": "ord_big_1",
+  "customerId": "cus_2",
+  "currency": "GBP",
+  "paymentToken": "tok_flaky",
+  "lines": [{ "sku": "SKU-B", "quantity": 1, "unitPriceMinor": 75000 }],
+  "shippingAddress": { "line1": "2 Road", "city": "Leeds", "postcode": "LS1 1AA", "country": "GB" }
+}

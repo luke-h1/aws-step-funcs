@@ -1,0 +1,7 @@
+orderId,customerId,currency,paymentToken,sku,quantity,unitPriceMinor,line1,city,postcode,country
+imp_001,cus_10,GBP,tok_ok,SKU-A,1,1500,1 Road,London,E1 1AA,GB
+imp_002,cus_11,GBP,tok_decline,SKU-A,1,1500,2 Road,London,E1 1AB,GB
+imp_003,fraud-12,EUR,tok_ok,SKU-B,1,2000,3 Rue,Paris,75001,FR
+imp_004,cus_13,USD,tok_flaky,SKU-A,2,1500,4 Ave,New York,10001,US
+imp_005,cus_14,GBP,tok_ok,SKU-A,1,1500,5 Road,Atlantis,00000,XX
+imp_006,cus_15,GBP,tok_ok,SKU-A,two,1500,6 Road,London,E1 1AC,GB

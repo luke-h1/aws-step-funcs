@@ -1,0 +1,44 @@
+name: Destroy
+on:
+  workflow_dispatch:
+    inputs:
+      env:
+        description: 'Environment to destroy'
+        required: true
+        default: 'staging'
+        type: choice
+        options:
+          - staging
+          - production
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  TF_VAR_env: ${{ github.event.inputs.env }}
+  TF_VAR_api_key: destroy-placeholder
+  TF_VAR_deployed_by: ${{ github.actor }}
+
+jobs:
+  destroy:
+    name: Destroy ${{ github.event.inputs.env }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ github.head_ref }}
+
+      - name: Install
+        uses: ./.github/actions/install
+
+      - name: Destroy ${{ github.event.inputs.env }} environment
+        uses: ./.github/actions/destroy
+        with:
+          environment: ${{ github.event.inputs.env }}
+          aws-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}

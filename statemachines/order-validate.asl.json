@@ -1,0 +1,176 @@
+{
+  "StartAt": "Checks",
+  "States": {
+    "Checks": {
+      "Type": "Parallel",
+      "Branches": [
+        {
+          "StartAt": "ValidateOrder",
+          "States": {
+            "ValidateOrder": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${fn_validate_order}",
+                "Payload": {
+                  "orderId.$": "$.orderId",
+                  "order.$": "$.order"
+                }
+              },
+              "ResultSelector": {
+                "totalMinor.$": "$.Payload.totalMinor",
+                "currency.$": "$.Payload.currency",
+                "lineCount.$": "$.Payload.lineCount"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.AWSLambdaException",
+                    "Lambda.SdkClientException",
+                    "Lambda.TooManyRequestsException"
+                  ],
+                  "IntervalSeconds": 1,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2,
+                  "JitterStrategy": "FULL"
+                }
+              ],
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "FraudCheck",
+          "States": {
+            "FraudCheck": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${fn_fraud_check}",
+                "Payload": {
+                  "orderId.$": "$.orderId",
+                  "order.$": "$.order"
+                }
+              },
+              "ResultSelector": {
+                "score.$": "$.Payload.score"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": ["FraudServiceUnavailable"],
+                  "IntervalSeconds": 1,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2,
+                  "JitterStrategy": "FULL"
+                },
+                {
+                  "ErrorEquals": [
+                    "Lambda.ServiceException",
+                    "Lambda.AWSLambdaException",
+                    "Lambda.SdkClientException",
+                    "Lambda.TooManyRequestsException"
+                  ],
+                  "IntervalSeconds": 1,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2,
+                  "JitterStrategy": "FULL"
+                }
+              ],
+              "End": true
+            }
+          }
+        }
+      ],
+      "ResultSelector": {
+        "totalMinor.$": "$[0].totalMinor",
+        "currency.$": "$[0].currency",
+        "lineCount.$": "$[0].lineCount",
+        "fraudScore.$": "$[1].score"
+      },
+      "Catch": [
+        {
+          "ErrorEquals": ["InvalidOrder"],
+          "ResultPath": "$.error",
+          "Next": "ParseInvalidCause"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "ResultPath": "$.error",
+          "Next": "ChecksFailed"
+        }
+      ],
+      "Next": "ScoreRisk"
+    },
+    "ScoreRisk": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.fraudScore",
+          "NumericGreaterThanEquals": ${fraud_reject_score},
+          "Next": "RejectFraud"
+        },
+        {
+          "Variable": "$.totalMinor",
+          "NumericGreaterThan": ${approval_threshold_minor},
+          "Next": "NeedsApproval"
+        }
+      ],
+      "Default": "AutoApproved"
+    },
+    "NeedsApproval": {
+      "Type": "Pass",
+      "Parameters": {
+        "valid": true,
+        "requiresApproval": true,
+        "totalMinor.$": "$.totalMinor",
+        "currency.$": "$.currency",
+        "lineCount.$": "$.lineCount",
+        "fraudScore.$": "$.fraudScore"
+      },
+      "End": true
+    },
+    "AutoApproved": {
+      "Type": "Pass",
+      "Parameters": {
+        "valid": true,
+        "requiresApproval": false,
+        "totalMinor.$": "$.totalMinor",
+        "currency.$": "$.currency",
+        "lineCount.$": "$.lineCount",
+        "fraudScore.$": "$.fraudScore"
+      },
+      "End": true
+    },
+    "RejectFraud": {
+      "Type": "Pass",
+      "Parameters": {
+        "valid": false,
+        "reason.$": "States.Format('fraud score {} is at or above ${fraud_reject_score}', $.fraudScore)"
+      },
+      "End": true
+    },
+    "ParseInvalidCause": {
+      "Comment": "Cause is the Lambda error as a JSON string. An intrinsic result cannot be indexed in the same expression, so a second Pass state reads errorMessage.",
+      "Type": "Pass",
+      "Parameters": {
+        "cause.$": "States.StringToJson($.error.Cause)"
+      },
+      "Next": "Invalid"
+    },
+    "Invalid": {
+      "Type": "Pass",
+      "Parameters": {
+        "valid": false,
+        "reason.$": "$.cause.errorMessage"
+      },
+      "End": true
+    },
+    "ChecksFailed": {
+      "Comment": "The parent sees this only as States.TaskFailed. The name below survives only inside the Cause string.",
+      "Type": "Fail",
+      "ErrorPath": "$.error.Error",
+      "CausePath": "$.error.Cause"
+    }
+  }
+}
