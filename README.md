@@ -1,62 +1,23 @@
 # aws-step-funcs
 
-An order fulfilment system on AWS Step Functions, with Go Lambdas and Terraform.
-The purpose of this project is to find the limits of Step Functions.
-Each design choice pushes into a known constraint.
-This file records the constraints and the glue code that each one needs.
+Order fulfilment on Step Functions + Go Lambdas + Terraform. Built to find where Step Functions hurts.
 
-## What is in this repository
+**TL;DR:** glue + infra outweigh business logic about 6 to 1. Good for long waits and direct AWS calls. Bad when most steps are Lambdas passing domain data around.
 
-| State machine | Type | Query language | What it shows |
-| --- | --- | --- | --- |
-| `order-saga` | Standard | JSONPath | Saga with manual compensation, task token approval, DynamoDB direct integration, nested Express child |
-| `order-validate` | Express | JSONPath | Parallel branches, at-least-once execution, child errors that the parent cannot see |
-| `bulk-import` | Standard | JSONPath | Distributed Map over a CSV in S3, item batches, ResultWriter output |
-| `reconcile` | Standard | JSONata | Paged loop that starts a new copy of itself before the 25,000 event limit |
-
-Other parts:
-
-- `cmd/` contains 12 Lambda entry points. Each one is one zip, built by the `Makefile`.
-- `internal/` contains the domain code and the glue code.
-- `internal/asl/` contains a contract test between the ASL files and the Go types.
-- `terraform/` uses the foam-proxy pattern: S3 backend with `-backend-config`, a lock table, `var.env`, `var.tags`, arm64 `provided.al2023` Lambdas, SNS alarms.
-- `.github/` uses the foam-proxy composite actions: install, validate, build, deploy, destroy.
-
-## Flow of an order
-
-```
-POST /orders
-  -> api Lambda: put order JSON in S3 (claim check), StartExecution(name = orderId)
-order-saga
-  RecordOrder (DynamoDB putItem)
-  Validate (startExecution.sync:2 -> order-validate, Express)
-      Parallel: ValidateOrder | FraudCheck  -> Choice on score and total
-  IsValid? -- no --> ValidationRejected -> MarkRejected -> Rejected (success)
-  ReserveInventory (DynamoDB transaction in Go)
-  NeedsApproval? -- yes --> RequestApproval (waitForTaskToken)
-                               POST /orders/{id}/approval -> SendTaskSuccess / SendTaskFailure
-  ChargePayment (idempotency key from execution name)
-  ShipOrder
-  MarkCompleted -> Completed
-  Compensation: RefundIfCharged -> ReleaseInventory -> AfterCompensation -> MarkRejected | MarkFailed
-  Any compensation fault -> CompensationFailed (log metric alarm)
-```
-
-## Commands
+## Run it
 
 ```sh
-make test          # unit tests and ASL contract tests
-make lint          # golangci-lint, foam-proxy config
-make zips          # build/<function>.zip for every cmd/
-make tf-validate   # terraform init -backend=false and validate
-scripts/validate-asl.sh   # render each ASL template and call the AWS validator (needs credentials)
+make test          # unit + ASL contract tests
+make lint
+make zips          # build/<fn>.zip per cmd/
+make tf-validate
+scripts/validate-asl.sh   # AWS validator, needs creds
 ```
 
-To deploy by hand:
+Deploy by hand:
 
 ```sh
-make zips
-cd terraform
+make zips && cd terraform
 terraform init -backend-config="key=step-funcs/staging.tfstate" -backend-config="bucket=aws-step-funcs-staging-terraform-state"
 TF_VAR_env=staging TF_VAR_api_key=change-me terraform apply
 ../scripts/seed-inventory.sh "$(terraform output -raw inventory_table)"
@@ -65,229 +26,229 @@ curl -X POST "$(terraform output -raw base_url)/orders/ord_big_1/approval" -H 'x
 curl -X POST "$(terraform output -raw base_url)/imports" -H 'x-api-key: change-me' --data-binary @../events/orders.csv
 ```
 
-Payment tokens control the fake provider: `tok_decline` declines, `tok_flaky` fails 50% of calls, `tok_fraud_down` makes the fraud check fail.
+Fake payment tokens: `tok_decline` declines, `tok_flaky` fails 50%, `tok_fraud_down` breaks fraud check.
 
-## Size of the glue
+## What's here
+
+| State machine | Type | Lang | Shows |
+| --- | --- | --- | --- |
+| `order-saga` | Standard | JSONPath | saga, task token approval, DynamoDB direct, nested Express child |
+| `order-validate` | Express | JSONPath | parallel, at-least-once, hidden child errors |
+| `bulk-import` | Standard | JSONPath | Distributed Map over S3 CSV |
+| `reconcile` | Standard | JSONata | loop that restarts itself before 25k events |
+
+- `cmd/` - 12 Lambdas, one zip each
+- `internal/` - domain code + glue
+- `internal/asl/` - contract test: ASL vs Go types
+- `terraform/`, `.github/` - infra + CI
+
+## Architecture
+
+Three entry points, four workflows. Each workflow has its own diagram below.
+
+```mermaid
+flowchart LR
+  post["POST /orders"] --> saga["order-saga"]
+  csv["POST /imports"] --> bulk["bulk-import"]
+  cron["Daily schedule"] --> reconcile["reconcile"]
+  saga --> validate["order-validate"]
+  bulk -- one saga per row --> saga
+```
+
+### 1. Place an order
+
+```mermaid
+flowchart TB
+  api["API: save order to S3, start saga"] --> v["Validate<br/>Express child: validate-order + fraud-check"]
+  v --> r["Reserve stock<br/>Dynamo: inventory"]
+  r --> big{"Big order?"}
+  big -- yes --> h["Wait for a human<br/>POST /orders/{id}/approval"]
+  big -- no --> c
+  h --> c["Charge card<br/>Dynamo: payments"]
+  c --> s["Ship"]
+  s --> done(["Completed"])
+  r & h & c & s -. fails .-> undo["Undo in reverse<br/>refund, then release stock"]
+  undo --> rej(["Rejected or Failed"])
+```
+
+- Every step re-reads the order from S3. Only `{bucket, key}` travels in state.
+- The saga writes order status to `Dynamo: orders`.
+
+### 2. Bulk import a CSV
+
+```mermaid
+flowchart TB
+  api["API: save CSV to S3, start bulk-import"] --> map["Distributed Map<br/>reads CSV in batches of rows"]
+  map --> batch["import-batch, per batch<br/>starts one order-saga per row"]
+  batch --> results["Map writes results to S3"]
+  results --> summary["import-summary<br/>counts started, duplicates, rejected"]
+```
+
+### 3. Settle payments
+
+```mermaid
+flowchart LR
+  cron["EventBridge Scheduler"] --> rec["reconcile (JSONata)"]
+  rec --> settle["payment-settle<br/>one page per loop"]
+  settle --> dyn[("Dynamo: payments")]
+  rec -- "after N pages, start a fresh copy" --> rec
+```
+
+### Alarms
+
+Failed executions and `CompensationFailed` go to CloudWatch alarms, then SNS email.
+
+## Order flow
+
+```
+POST /orders -> api: order JSON to S3, StartExecution(name = orderId)
+order-saga
+  RecordOrder -> Validate (order-validate, Express) -> IsValid?
+    no  -> Rejected
+    yes -> ReserveInventory -> NeedsApproval? -> RequestApproval (task token)
+        -> ChargePayment -> ShipOrder -> Completed
+  on error: [RefundIfCharged ->] ReleaseInventory -> Rejected | Failed
+  compensation error -> CompensationFailed (alarm)
+```
+
+## The glue tax
 
 | Part | Lines |
 | --- | --- |
-| ASL (4 files) | 905 |
-| Terraform | 936 |
-| Go, not tests | 2,118 |
-| Go, of which domain logic (order, fraud, inventory, payment, shipping) | 568 |
+| ASL (4 files) | 899 |
+| Terraform | 929 |
+| Go (non-test) | 2,087 |
+| Go domain logic (order, fraud, inventory, payment, shipping) | 569 |
 | Go tests | 774 |
 
-The business rules are about one quarter of the Go code.
-The ASL and the Terraform together are larger than all the Go code.
-The ASL has 9 copies of the same Lambda retry block and 9 `ResultSelector` blocks.
-ASL has no import, function, or variable for a shared retry policy.
+- Business rules = ~1/4 of the Go.
+- Glue (ASL + Terraform + non-domain Go) = ~3,350 lines vs 569 domain.
+- ASL + Terraform > all the Go.
+- Same Lambda retry block copy-pasted 9 times. ASL has no imports, functions or variables.
 
-## Constraints that this project hits
+## Problems with Step Functions
 
-### 1. Error names are strings across a process boundary
+Each one: **problem**, then the glue it forced.
 
-`Retry` and `Catch` match `ErrorEquals` against a string.
-For a Go Lambda, aws-lambda-go makes that string from the Go type name with reflection.
-If you wrap an error with `fmt.Errorf("...: %w", err)`, Step Functions gets `wrapError`.
-Then `Catch: ["PaymentDeclined"]` does not match, and the order goes to the wrong branch.
+### 1. Error names are strings
 
-Glue:
+`Catch` matches on a string. Wrap a Go error with `%w` and Step Functions sees `wrapError`, so `Catch: ["PaymentDeclined"]` misses and the order takes the wrong branch. A typo in the JSON breaks compensation with no compile error.
 
-- `internal/sfnerr/sfnerr.go:54` (`Boundary`) unwraps to a typed error and returns `messages.InvokeResponse_Error` with the correct name.
-- Every `cmd/*/main.go` wraps its handler with `sfnerr.Handler`.
-- `internal/sfnerr/sfnerr_test.go` proves the `wrapError` problem.
-- `internal/asl/asl_test.go` (`TestErrorNamesMatchGo`) checks that each custom name in the ASL exists in Go, and that each Go name has a match in the ASL.
+Glue: `sfnerr.Handler` unwraps to the right name. `TestErrorNamesMatchGo` checks ASL and Go names match both ways.
 
-Without the contract test, a typo in a JSON file breaks compensation in production with no compile error.
+### 2. Nested workflows hide child errors
 
-### 2. A nested workflow hides the error name of the child
+Child failure shows up in the parent as `States.TaskFailed`. Real name is buried in `Cause` as stringified JSON. Can't `Catch` on it.
 
-`order-saga` starts `order-validate` with `startExecution.sync:2`.
-A failure in the child arrives in the parent as `States.TaskFailed`.
-The real error name is in the `Cause` field, as JSON text inside a string.
-The parent cannot `Catch` on `InvalidOrder` or `FraudServiceUnavailable`.
+Glue: child catches its own errors and returns `{"valid": false}` as success. Parent branches with `Choice`. Reading the error message takes two Pass states, because `States.StringToJson(...).field` isn't allowed.
 
-Glue:
+### 3. 256 KiB state limit, and everything is in history
 
-- The child catches its own errors and returns `{"valid": false, "reason": ...}` as a successful result.
-- The parent uses a `Choice` on `$.validation.result.valid`.
-- The parent retries `States.TaskFailed` for all child failures, because it cannot select one (`statemachines/order-saga.asl.json:32`).
-- To read the Lambda error message, the child needs two Pass states (`statemachines/order-validate.asl.json:153`). `States.StringToJson($.error.Cause).errorMessage` is not valid. An intrinsic function result cannot have a path after it.
+Big orders and CSVs don't fit. All state is stored in history for 90 days, readable by anyone with `states:GetExecutionHistory`.
 
-### 3. State data is limited to 256 KiB, and it is visible in history
+Glue: claim check. State carries `{bucket, key}`, each Lambda re-reads S3 (5 GETs for one order). Saga state never holds the payment token. S3 deletes orders after 30 days. Only a Terraform validation keeps the approval timeout shorter than that.
 
-An order with many lines, or a CSV file, does not fit in the state input.
-Glue: the claim-check pattern in `internal/claimcheck`.
-The state machine carries `{bucket, key}`, and each Lambda reads the order from S3 again.
-`ValidateOrder`, `FraudCheck`, `ReserveInventory`, `ChargePayment` and `ShipOrder` each do one S3 GET for the same object.
+Gap: `bulk-import` does put tokens in state. CSV rows carry `paymentToken` into the Map child input.
 
-There is a second reason for the claim check.
-Step Functions keeps every state input and output in the execution history for 90 days.
-Any user with console access can read it.
-For this reason, the payment token is never in the state data. `payment-charge` reads it from S3.
+### 4. Missing path = uncatchable crash
 
-The claim check adds a lifetime problem.
-A Standard execution can run for one year.
-The S3 lifecycle rule deletes orders after `claim_check_retention_days`.
-Only a Terraform validation in `terraform/variables.tf` connects the two values.
+Read a path that isn't there and you get `States.Runtime`. `States.ALL` doesn't catch it. No compensation runs.
 
-### 4. A missing JSONPath is a fatal error that you cannot catch
+Hit 3 times:
+- `MarkRejected` reads `$.error` on a path with no error. Glue: Pass state fakes one.
+- `ReleaseInventory` can run before reserve returned an ID. Glue: rebuild the ID with `States.Format` (duplicated).
+- Failed Distributed Map has no `ResultWriterDetails`, so the summary can't run.
 
-If a path such as `$.error.Cause` is not in the state data, the execution fails with `States.Runtime`.
-`Catch: ["States.ALL"]` does not catch `States.Runtime`.
-No compensation runs.
+The contract test can't catch a bad path between two states.
 
-This project hits the problem in three places:
+### 5. Compensation is hand-drawn
 
-- `MarkRejected` reads `$.error.Error`. The validation path did not have `$.error`. Glue: the `ValidationRejected` Pass state (`order-saga.asl.json:86`) makes a fake `$.error`.
-- `ReleaseInventory` can run before `ReserveInventory` returns a result. It cannot read `$.reservation.reservationId`. Glue: the ASL calculates the reservation ID again with `States.Format` (`order-saga.asl.json:103` and `:370`). The charge idempotency key has the same duplication (`:200` and `:337`).
-- When the Distributed Map fails, the error output has no `ResultWriterDetails`. The summary step cannot run on that path, although the result files exist in S3 (`bulk-import.asl.json:78`).
+No `try/finally`, no saga primitive. Every step needs a `Catch`, a `ResultPath` and the right next step, in reverse order. One wrong `Next` = refund without stock release.
 
-The contract test catches a wrong `$.Payload.<field>` for a Lambda result.
-It does not catch a wrong path between two states.
+Glue: every compensation Lambda is idempotent and safe if the forward step never ran. `TestGraphIsWired` checks targets exist and states are reachable. Separate log metric to alarm on `CompensationFailed`, because `ExecutionsFailed` can't tell it apart.
 
-### 5. Compensation is a graph that you draw by hand
+### 6. Idempotency lives in the execution name
 
-Step Functions has no `try`/`finally` and no saga primitive.
-Each forward step needs a `Catch` with the correct `ResultPath`, and the correct next compensation step.
-The order of compensation must be the reverse of the forward order.
-A mistake in one `Next` value causes a refund without a stock release, or the opposite.
+Only dedup is the name: 80 chars max, limited charset, reserved 90 days.
 
-Glue:
+Same name gives:
+- same input, running: success
+- same input, closed: `ExecutionAlreadyExists`
+- different input: `ExecutionAlreadyExists`
 
-- `RefundIfCharged -> ReleaseInventory -> AfterCompensation` (`order-saga.asl.json:330`).
-- `AfterCompensation` (`:396`) is a `Choice` on error name strings. It decides if the result is a business rejection or a system failure.
-- Every compensation Lambda must be idempotent, and must work when the forward step never ran. `payment.Refund` and `inventory.Release` return "nothing to do" when no record exists.
-- A failed compensation goes to `CompensationFailed`. The `ExecutionsFailed` metric cannot separate it from other failures, so `terraform/alarms.tf` adds a log metric filter for it.
+You can't tell a safe retry from a real conflict. A timestamp in input breaks it. No lookup by name. An EventBridge rule can't set a name, so S3 triggers lose idempotency. Import uses the API and a SHA-256 of the CSV as the name.
 
-`TestGraphIsWired` checks that each `Next` target exists and that each state is reachable.
+### 7. 25,000 history event cap
 
-### 6. Execution names carry the idempotency, with sharp edges
+`reconcile` uses ~9 events per page (Terraform budgets 11 for retries). It would die after ~2,700 pages.
 
-The execution name is the only built-in deduplication.
-The name has a maximum of 80 characters and a limited set of characters.
-A name stays reserved for 90 days after the execution closes.
+Glue: count pages, start a fresh copy of itself with the cursor (`root-g<n>` naming so names don't grow). Base64 the DynamoDB cursor. Role needs `StartExecution` on itself.
 
-`StartExecution` with an existing name has these results:
+### 8. Terraform fights it
 
-- Same input, execution still running: success, the same ARN.
-- Same input, execution closed: `ExecutionAlreadyExists`.
-- Different input: `ExecutionAlreadyExists`.
+- Saga needs Lambda ARNs, Lambdas need saga ARN: cycle. Glue: build ARNs as strings. Typos show at runtime.
+- `${number}` placeholders make `.asl.json` invalid JSON. Editors complain, tests pre-process.
+- `templatefile` ignores extra vars, so one shared var map for all four.
+- Business rules split up: approval threshold in ASL (rendered by Terraform), order limit in a Go env var, approval timeout in both ASL and the approval Lambda.
 
-The caller cannot tell a safe repeat from a real conflict (`internal/imports/batch.go:79`).
-The input must be a pure function of the request. A timestamp in the input breaks idempotency.
-The API cannot look up an execution by name. `ExecutionArn` builds the ARN from a string (`internal/api/api.go:181`).
-EventBridge cannot set an execution name, so an S3 event trigger loses idempotency. The import uses the API and a SHA-256 of the CSV as the name.
+### 9. IAM you find out about at runtime
 
-### 7. A Standard execution stops at 25,000 history events
+Deploy succeeds. Execution fails later.
 
-One loop iteration in `reconcile` makes about 11 history events.
-After about 2,200 pages, the execution fails.
+- `.sync` needs `events:PutRule/PutTargets/DescribeRule` on an AWS-managed rule.
+- `.sync` on Express needs `express:` ARN, not `execution:`.
+- Distributed Map needs `StartExecution` on its own ARN.
+- Logging needs 8 `logs:` delivery and resource policy actions on `"*"`, and the `/aws/vendedlogs/states/` prefix or you hit the 5,120 char policy limit.
+- DynamoDB transactions need `PutItem` + `UpdateItem`. No `TransactWriteItems` action exists.
 
-Glue:
+### 10. Lambda envelope noise
 
-- `reconcile` counts its pages. At `reconcile_max_iterations`, it starts a new execution of itself with the cursor and ends (`reconcile.asl.json:68`).
-- The new name must not grow each time. The state machine carries the first name as `root` and adds `-g<generation>`.
-- The DynamoDB `LastEvaluatedKey` has no JSON type in the state data. `EncodeCursor` turns it into a base64 string (`internal/payment/settle.go:75`).
-- The IAM role must allow `states:StartExecution` on its own ARN.
+Every Lambda result comes wrapped in `{StatusCode, Payload, ...}`. Each task needs `ResultSelector` (or `OutputPath`) + `ResultPath`: JSONPath plumbing that does no work. DynamoDB direct saves a Lambda but numbers must be strings (`{"N.$": "States.Format(...)"}`).
 
-### 8. Terraform: cycles, invalid JSON, and split configuration
+### 11. Express gotchas
 
-- The saga definition needs the Lambda ARNs. The `api` and `import-batch` Lambdas need the saga ARN. A resource reference makes a cycle. Glue: Terraform builds the state machine ARNs as strings (`terraform/lambda.tf:12`). A typo in the name pattern shows only at run time.
-- A number placeholder such as `"TimeoutSeconds": ${approval_timeout_seconds}` makes the `.asl.json` file invalid JSON before `templatefile` renders it. Editors show errors. `internal/asl/asl.go:13` replaces these placeholders before the test parses the file.
-- `templatefile` fails on a missing variable. It does not fail on an extra variable. All four definitions get one shared variable map.
-- Business rules are in three places. The approval threshold is a literal in the ASL `Choice`. The order limit is a Go environment variable. The approval timeout is in the ASL and in the Lambda that sets the token TTL.
-- The Lambda configs have different shapes. A `for_each` cannot use an object with mixed attribute types, so it uses the names (`terraform/lambda.tf:164`).
+- At-least-once. Every task must be idempotent.
+- No history. Without `ALL` logging you're blind.
+- 5 min max. No human approvals.
 
-### 9. IAM that you discover at run time
+### 12. Distributed Map gotchas
 
-The deploy succeeds without these permissions. The execution fails later.
-
-- `startExecution.sync` needs `events:PutRule`, `events:PutTargets` and `events:DescribeRule` on a rule that AWS manages (`terraform/statemachines.tf:62`).
-- `.sync` on an Express child needs `DescribeExecution` on an `express:` ARN, not an `execution:` ARN.
-- A Distributed Map starts its children on the parent state machine. The parent role needs `states:StartExecution` on its own ARN (`terraform/statemachines.tf:80`).
-- Execution logs need eight `logs:*Delivery*` and resource policy actions on `"*"`.
-- Log groups must use the `/aws/vendedlogs/states/` prefix. Other names fill the 5,120 character CloudWatch Logs resource policy limit.
-- A DynamoDB transaction needs `PutItem` and `UpdateItem`. There is no `TransactWriteItems` IAM action.
-
-### 10. Each Lambda call returns an envelope
-
-The `lambda:invoke` integration returns `{StatusCode, ExecutedVersion, Payload, SdkHttpMetadata, ...}`.
-Every task needs a `ResultSelector` or an `OutputPath` to get `Payload`.
-Then it needs a `ResultPath` to keep the input.
-These are three fields of JSONPath for each step, and they do not do work.
-
-The direct DynamoDB integration removes one Lambda, but it adds typed JSON.
-A number must be a string: `{"N.$": "States.Format('{}', $.payment.amountMinor)"}`.
-
-### 11. Express workflows
-
-- Express runs at least once. Every task in `order-validate` must be idempotent.
-- Express keeps no execution history. Without logs at level `ALL` with execution data, you cannot see a failure.
-- Express has a maximum of 5 minutes, so a human approval cannot happen in Express.
-
-### 12. Distributed Map
-
-- The CSV reader gives each column as a string. `ParseRow` converts the numbers (`internal/imports/batch.go`).
-- CSV has no nested data. Each import row is an order with one line. JSONL input can solve this.
-- An error from a batch Lambda fails the full batch, and the retry repeats each row. Thus the batch Lambda returns results for each row and fails only on infrastructure errors.
-- `MaxConcurrency` limits the child executions. It does not limit the sagas that the children start. A 100,000 row CSV starts 100,000 sagas as fast as the children run.
-- The ResultWriter files contain each child output as a JSON string in a JSON file. `DecodeChildOutput` decodes it two times (`internal/imports/summary.go:124`).
+- CSV columns are all strings. Manual parsing.
+- CSV is flat. One line per order.
+- One bad row fails the batch, retry re-runs every row. Glue: return per-row results, only throw on infra errors.
+- `MaxConcurrency` doesn't limit the sagas children start. 100k rows = 100k sagas.
+- Result files hold JSON-in-a-string. Decode twice.
 
 ### 13. Task tokens
 
-- The token is about 1 KB of text. You must store it in your own table (`internal/approval`).
-- If the notification is lost, the execution waits until `TimeoutSeconds`.
-- A Lambda retry on the `waitForTaskToken` state makes a new token. The stored token must be overwritten.
-- `SendTaskSuccess` on an old token returns `TaskTimedOut`, `TaskDoesNotExist` or `InvalidToken`. The API must map these to HTTP 410 (`internal/approval/approval.go:154`).
-- The approval output has no schema. `approval.Decision` is a Go struct that nothing enforces on the ASL side.
-- `SendTaskFailure` sets the error name. The `ApprovalRejected` string is in Go and in the ASL.
+- ~1 KB token, store it yourself.
+- Lost notification = wait until timeout.
+- Retry makes a new token, overwrite the stored one.
+- Stale token returns 3 different errors. Map all to HTTP 410.
+- Approval output has no schema. `ApprovalRejected` string lives in Go and ASL.
 
-### 14. Versions and in-flight executions
+### 14. Deploys vs in-flight executions
 
-An execution keeps the definition that it started with.
-The Lambda ARNs in the definition are not qualified, so a running execution calls the newest Lambda code.
-After a deploy, an old definition can send an old payload shape to new code.
-To prevent this, you must publish Lambda versions and put qualified ARNs in each definition version.
-This project does not do that, so the Go input types must stay backward compatible.
+Running executions keep the old definition but call the newest Lambda (unqualified ARNs). Old payload shape hits new code. This project doesn't publish versions, so Go input types must stay backward compatible.
 
-### 15. Local tests
+### 15. No local runtime
 
-There is no local runtime that matches the service.
-Step Functions Local is no longer supported, and it did not support all integrations.
-This project tests what it can:
+Step Functions Local is unsupported and never covered everything. Testing here = Go unit tests + ASL contract test + AWS validator. `TestState` runs one state. A full saga needs a real deploy.
 
-- Go unit tests for each Lambda with fakes.
-- The ASL contract test in `internal/asl`.
-- `scripts/validate-asl.sh` calls the `ValidateStateMachineDefinition` API on the rendered templates.
+## JSONata vs JSONPath
 
-The `TestState` API can run one state against AWS. A full saga test needs a deployed environment.
+`reconcile` (JSONata) needs less glue:
 
-## JSONata compared to JSONPath
+- `Assign` keeps variables. No `ResultPath` juggling. (`Assign` works in JSONPath too, but the JSONPath machines here don't use it.)
+- `$iteration + 1` instead of `States.MathAdd` + Pass states.
+- `$states.result.Payload.x` instead of `ResultSelector`.
 
-`reconcile` uses JSONata. It needs less glue than the JSONPath machines:
+Problems 4, 6 and 7 don't go away. A bad JSONata expression is still `States.Runtime`.
 
-- `Assign` keeps variables between states. JSONPath must keep all data in one JSON document and use `ResultPath` to avoid loss.
-- Arithmetic and defaults are expressions, for example `$iteration + 1`. JSONPath needs `States.MathAdd` and Pass states.
-- `$states.result.Payload.nextCursor` reads the Lambda result without `ResultSelector`.
+## Not verified
 
-The constraints in sections 4, 6 and 7 stay the same.
-A wrong JSONata expression is also a `States.Runtime` error.
+Never deployed. No AWS creds when built.
 
-## Summary
-
-Step Functions gives these for no code: durable waits, retries with backoff, a visual history, task tokens and a managed fan-out.
-The cost is a second program in JSON with no types, no reuse and no local runtime.
-The contract between that program and the Go code is a set of strings.
-In this project, the glue and the infrastructure are larger than the business logic by about 4 to 1.
-
-Step Functions is a good fit when a workflow waits for a long time, or calls AWS services directly with little data.
-It is a poor fit when most steps are Lambdas that pass domain data to each other.
-
-## What is not verified
-
-No AWS credentials were available when this project was built. These items have no deploy test:
-
-- The project was not deployed. `terraform validate` passes, and all four templates render to valid JSON.
-- The AWS validator did not check the ASL. Run `scripts/validate-asl.sh` first.
-- These items have the highest risk: `ItemBatcher.BatchInput` with a path in JSONPath, the IAM resource for `SendTaskSuccess`, and the `express:` ARN for `.sync` on an Express child.
+- `terraform validate` passes. Templates render to valid JSON.
+- ASL not checked by AWS yet. Run `scripts/validate-asl.sh` first.
+- Highest risk: `ItemBatcher.BatchInput` with JSONPath, IAM resource for `SendTaskSuccess`, `express:` ARN for `.sync`.
